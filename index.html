@@ -743,6 +743,7 @@ strong, b{ font-weight:500; }
 .dd__slide.is-on img{ transform:scale(1); }
 .dd__track.is-swap .dd__slide, .dd__track.is-swap .dd__slide img{ transition:none !important; }
 .dd__slide.is-broken img{ display:none; }
+.dd__slide img[data-audit="pending"]{ visibility:hidden; }
 .dd__slide.is-broken{ background:repeating-linear-gradient(-45deg, #18242B 0 10px, #1B2830 10px 20px); }
 .dd__slide figcaption{ position:absolute; left:0; right:0; bottom:0; padding:80px 24px 22px; background:linear-gradient(transparent, rgba(12,18,22,.85)); display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 14px; }
 .dd__slide figcaption .tag{ align-self:center; }
@@ -1805,6 +1806,16 @@ const COMPANY = {
     endpoint: "https://eg-executive-dashboard.bshives.workers.dev/drone",
     photosPerProject: 3,
     refreshMs: 60 * 60 * 1000,
+    // Photo quality check: each drone photo is scored in the browser before it
+    // is shown, and blurry, spun, ground-level or badly exposed shots are
+    // skipped in favour of the project's next newest photo.
+    //   minDetail     sharpness a photo needs. In testing, sharp aerials scored
+    //                 1,500 to 2,900 and spun or blurry shots 70 to 620.
+    //                 Raise it to be stricter, lower it if good photos are skipped.
+    //   maxSoftShare  share of the frame allowed to be out of focus (0.2 = 20%)
+    //   minLight / maxLight  average brightness limits (0 to 255)
+    //   debug: true   logs every photo's scores to the browser console
+    audit: { enabled: true, minDetail: 900, maxSoftShare: 0.2, minLight: 35, maxLight: 225, debug: false },
     projects: [
       { name: "Banyan High Point",             city: "Aurora, CO",   projectId: "Project:64a710f0b9342ac30b004ba6", photoGroup: "Photos Plan 5" },
       { name: "Emblem Mesa",                   city: "Mesa, AZ", projectId: "Project:66b0ce0d79e6b866bc965f27", photoGroup: "Photo Group #1" },
@@ -2404,6 +2415,112 @@ function wireWork(){
      erases a project that loaded before. */
 const DD = { slides: [], view: [], i: 0, live: false, timer: 0, loaded: false, shown: false, proj: {}, bad: new Set(), refetched: new Set(), busy: false };
 const DD_CACHE_KEY = "tgc-dd-projects-v2";
+/* ---------- Photo quality check ----------
+   A photo is shrunk to 480px wide (by halves, so pixels are averaged rather
+   than skipped) and split into an 8 x 6 grid. Clear-sky tiles are ignored and
+   every other tile is scored for sharpness (variance of the Laplacian).
+   A photo is skipped when:
+   - the middle tile score is under minDetail: the whole frame is smeared,
+     as when the drone spins or moves during the shot;
+   - more than maxSoftShare of the tiles have almost no detail: a big part of
+     the frame is out of focus, as with a camera on the ground or a blocked lens;
+   - it is far too dark or too bright.
+   Verdicts are saved in this browser, so each photo is only checked once.
+   To recheck everything, run localStorage.removeItem("tgc-dd-audit-v1").
+   To score any photo by hand, run ddCheckPhoto("photo url") in the console. */
+const DD_AUDIT_KEY = "tgc-dd-audit-v1";
+const DDA = { verdict: {}, readable: true };
+try { DDA.verdict = JSON.parse(localStorage.getItem(DD_AUDIT_KEY) || "{}") || {}; } catch (e) {}
+const ddPhotoKey = src => String(src).split("?")[0];          // signed links change, the file path doesn't
+const ddVerdict = src => DDA.verdict[ddPhotoKey(src)];       // 1 passed, 0 failed, undefined not checked yet
+function ddVerdictSet(src, ok){
+  DDA.verdict[ddPhotoKey(src)] = ok ? 1 : 0;
+  const keys = Object.keys(DDA.verdict);
+  if (keys.length > 800) keys.slice(0, keys.length - 800).forEach(k => delete DDA.verdict[k]);
+  try { localStorage.setItem(DD_AUDIT_KEY, JSON.stringify(DDA.verdict)); } catch (e) {}
+}
+function ddAuditCfg(){ return Object.assign({ enabled: true, minDetail: 900, maxSoftShare: 0.2, minLight: 35, maxLight: 225, debug: false }, C.drone.audit || {}); }
+const ddAuditOn = () => ddAuditCfg().enabled && DDA.readable;
+
+/* Scores a loaded photo; null when it can't be read (it is then shown unchecked) */
+function ddScore(img){
+  const A = ddAuditCfg();
+  let w = img.naturalWidth, h = img.naturalHeight, src = img;
+  if (!w || !h || w < 480) return null;
+  try {
+    while (w >= 960) {
+      const half = document.createElement("canvas");
+      half.width = Math.floor(w / 2); half.height = Math.floor(h / 2);
+      half.getContext("2d").drawImage(src, 0, 0, half.width, half.height);
+      src = half; w = half.width; h = half.height;
+    }
+    const W = 480, H = Math.max(60, Math.round(h * W / w));
+    const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+    const ctx = cv.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(src, 0, 0, W, H);
+    const px = ctx.getImageData(0, 0, W, H).data;
+    const g = new Float32Array(W * H);
+    let total = 0;
+    for (let i = 0, j = 0; i < g.length; i++, j += 4) { g[i] = 0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]; total += g[i]; }
+    const light = total / g.length;
+    const cols = 8, rows = 6, tw = Math.floor(W / cols), th = Math.floor(H / rows), tiles = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      let n = 0, s1 = 0, s2 = 0, red = 0, blue = 0;
+      for (let y = r * th + 1; y < (r + 1) * th - 1; y++) for (let x = c * tw + 1; x < (c + 1) * tw - 1; x++) {
+        const i = y * W + x, l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - W] - g[i + W];
+        s1 += l; s2 += l * l; n++; red += px[i * 4]; blue += px[i * 4 + 2];
+      }
+      const v = s2 / n - (s1 / n) * (s1 / n);
+      const sky = r < rows / 2 && v < 30 && blue / n > red / n + 20;
+      if (!sky) tiles.push(v);
+    }
+    if (!tiles.length) return { ok: false, why: "no ground in frame", detail: 0, soft: 1, light: Math.round(light) };
+    tiles.sort((a, b) => a - b);
+    const mid = tiles.length >> 1;
+    const detail = tiles.length % 2 ? tiles[mid] : (tiles[mid - 1] + tiles[mid]) / 2;
+    const soft = tiles.filter(v => v < 40).length / tiles.length;
+    const why = light < A.minLight ? "too dark" : light > A.maxLight ? "too bright"
+      : detail < A.minDetail ? "blurry" : soft > A.maxSoftShare ? "large out-of-focus area" : "";
+    return { ok: !why, why, detail: Math.round(detail), soft: Math.round(soft * 100) / 100, light: Math.round(light) };
+  } catch (e) { return null; }    // the photo host doesn't allow reading the pixels
+}
+window.ddCheckPhoto = url => new Promise(res => {
+  const im = new Image(); im.crossOrigin = "anonymous";
+  im.onload = () => res(ddScore(im)); im.onerror = () => res(null); im.src = url;
+});
+
+/* Loads a slide's photo, checking it first when it's a live drone photo */
+function ddLoadSlide(img, s){
+  const plain = () => {
+    img.onerror = () => ddBad(s);
+    img.onload = () => { if (img.naturalWidth < 40) ddBad(s); };
+    img.src = img.dataset.src;
+  };
+  if (!s.live || !ddAuditOn() || ddVerdict(s.src) === 1) return plain();
+  img.dataset.audit = "pending";
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    if (img.naturalWidth < 40) return ddBad(s);
+    const r = ddScore(img);
+    if (ddAuditCfg().debug) console.info(`Photo check, ${s.name}: ${!r ? "not checked" : r.ok ? "shown" : "skipped (" + r.why + ")"}`, r || "", s.src);
+    if (r) ddVerdictSet(s.src, r.ok);
+    if (!r || r.ok) delete img.dataset.audit; else ddBad(s);
+  };
+  // It failed with the check on: try it plainly. If it loads that way, the
+  // photo host doesn't allow the check, so photos are shown unchecked.
+  img.onerror = () => {
+    img.onerror = () => ddBad(s);
+    img.onload = () => {
+      delete img.dataset.audit;
+      if (img.naturalWidth < 40) return ddBad(s);
+      if (DDA.readable) { DDA.readable = false; console.warn("DroneDeploy photo check is off: the photo host doesn't allow the page to read photos, so they're shown unchecked. Serving the photos through the Worker turns the check back on."); }
+    };
+    img.removeAttribute("crossorigin");
+    img.src = img.dataset.src;
+  };
+  img.src = img.dataset.src;
+}
+
 const ddSleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function ddQuery(query, variables, tries = 4){
@@ -2485,7 +2602,7 @@ function ddBuild(){
   const per = C.drone.photosPerProject || 3;
   const lists = C.drone.projects.map(p => {
     const entry = DD.proj[p.projectId]; if (!entry) return [];
-    return entry.pool.filter(x => !DD.bad.has(x.src)).slice(0, per)
+    return entry.pool.filter(x => !DD.bad.has(x.src) && ddVerdict(x.src) !== 0).slice(0, per)
       .map(x => ({ src: x.src, date: x.date, name: p.name, city: p.city, pid: p.projectId, live: true }));
   });
   const mixed = [];
@@ -2540,10 +2657,7 @@ function ddGo(i){
     f.classList.toggle("is-on", on); f.setAttribute("aria-hidden", String(!on));
     const img = $("img", f);
     if (near && !img.getAttribute("src")) {
-      const s = DD.view[k];
-      img.onerror = () => ddBad(s);
-      img.onload = () => { if (img.naturalWidth < 40) ddBad(s); };
-      img.src = img.dataset.src;
+      ddLoadSlide(img, DD.view[k]);
     }
   });
   const cur = DD.view[DD.i];
@@ -2564,7 +2678,7 @@ function ddBad(s){
   if (DD.bad.has(s.src)) return;
   DD.bad.add(s.src);
   const entry = DD.proj[s.pid];
-  const left = entry ? entry.pool.filter(x => !DD.bad.has(x.src)).length : 0;
+  const left = entry ? entry.pool.filter(x => !DD.bad.has(x.src) && ddVerdict(x.src) !== 0).length : 0;
   if (!left && !DD.refetched.has(s.pid)) {
     DD.refetched.add(s.pid);
     const p = C.drone.projects.find(x => x.projectId === s.pid);
